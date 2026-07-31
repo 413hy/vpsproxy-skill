@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import socket
+import subprocess
 from pathlib import Path
 from subprocess import CompletedProcess
 from typing import Any
@@ -10,6 +11,19 @@ from typing import Any
 import pytest
 
 from vps_proxy_manager.remote import payload
+
+
+def test_status_probe_timeout_returns_structured_failure(monkeypatch: Any) -> None:
+    def timeout(*_args: object, **_kwargs: object) -> CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(["curl"], 12, output="partial", stderr="stalled")
+
+    monkeypatch.setattr(payload, "run", timeout)
+
+    result = payload.run_probe(["curl"], timeout=12)
+
+    assert result.returncode == 124
+    assert result.stdout == "partial"
+    assert "probe timed out after 12 seconds" in result.stderr
 
 
 def test_remote_subscription_fetch_blocks_private_dns(monkeypatch: Any) -> None:

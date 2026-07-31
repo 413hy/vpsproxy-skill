@@ -1275,7 +1275,7 @@ async def show_tasks(
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
-                f"#{item.id} {item.kind.value} · {item.status.value} {item.progress}%",
+                f"#{item.id} {item.kind.value} · {_task_status_label(item)} {item.progress}%",
                 callback_data=f"t:v:{item.id}",
             )
         ]
@@ -2001,12 +2001,12 @@ def _consistency_label(mode: ProxyMode, status: dict[str, Any]) -> str:
 
 
 def _task_text(task: Task) -> str:
-    resolved_task_id = _resolved_task_id(task)
+    resolution = _task_resolution_text(task)
     return (
-        f"任务 #{task.id}\n类型：{task.kind.value}\n状态：{task.status.value}\n"
+        f"任务 #{task.id}\n类型：{task.kind.value}\n状态：{_task_status_label(task)}\n"
         f"进度：{task.progress}%\n结果：{task.message}"
         + (f"\n错误代码：{task.error_code}" if task.error_code else "")
-        + (f"\n解决状态：已由任务 #{resolved_task_id} 验证解决" if resolved_task_id else "")
+        + (f"\n解决状态：{resolution}" if resolution else "")
     )
 
 
@@ -2050,6 +2050,25 @@ def _task_codex_id(task: Task) -> int | None:
 def _resolved_task_id(task: Task) -> int | None:
     value = (task.result or {}).get("resolved_by_task_id")
     return int(value) if isinstance(value, int | str) and str(value).isdigit() else None
+
+
+def _task_status_label(task: Task) -> str:
+    if task.status == TaskStatus.failed and _task_resolution_text(task):
+        return "已解决"
+    return task.status.value
+
+
+def _task_resolution_text(task: Task) -> str:
+    result = task.result or {}
+    resolved_task_id = _resolved_task_id(task)
+    if resolved_task_id:
+        return f"已由任务 #{resolved_task_id} 验证解决"
+    if result.get("monitor_recovered_at"):
+        return "后续巡检已确认恢复"
+    superseded = result.get("monitor_superseded_by_task_id")
+    if isinstance(superseded, int | str) and str(superseded).isdigit():
+        return f"已转为任务 #{int(superseded)} 的其他故障"
+    return ""
 
 
 def _test_result_text(item: Any) -> str:

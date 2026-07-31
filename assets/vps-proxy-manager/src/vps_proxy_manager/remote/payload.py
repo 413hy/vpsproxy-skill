@@ -17,7 +17,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-AGENT_VERSION = "0.3.2"
+AGENT_VERSION = "0.3.3"
 BASE = Path("/etc/vps-proxy-manager")
 BACKUPS = BASE / "backups"
 LIBRARY = BASE / "library"
@@ -41,6 +41,26 @@ def run(
     argv: list[str], *, check: bool = True, timeout: int = 60
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(argv, check=check, text=True, capture_output=True, timeout=timeout)
+
+
+def run_probe(argv: list[str], *, timeout: int = 12) -> subprocess.CompletedProcess[str]:
+    try:
+        return run(argv, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        stdout = (
+            exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else exc.stdout
+        )
+        stderr = (
+            exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr
+        )
+        detail = str(stderr or "").strip()
+        timeout_detail = f"probe timed out after {timeout} seconds"
+        return subprocess.CompletedProcess(
+            argv,
+            124,
+            stdout=str(stdout or ""),
+            stderr=f"{detail}\n{timeout_detail}".strip(),
+        )
 
 
 def ok(data: dict[str, Any] | None = None) -> None:
@@ -982,7 +1002,7 @@ def status() -> None:
         else []
     )
     outbound = (
-        run(
+        run_probe(
             [
                 "curl",
                 "--noproxy",
@@ -992,14 +1012,13 @@ def status() -> None:
                 "8",
                 "https://ifconfig.co/json",
             ],
-            check=False,
             timeout=12,
         )
         if shutil.which("curl")
         else None
     )
     connectivity = (
-        run(
+        run_probe(
             [
                 "curl",
                 "--noproxy",
@@ -1013,7 +1032,6 @@ def status() -> None:
                 "8",
                 "https://www.gstatic.com/generate_204",
             ],
-            check=False,
             timeout=12,
         )
         if shutil.which("curl")

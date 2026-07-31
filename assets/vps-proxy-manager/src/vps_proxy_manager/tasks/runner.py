@@ -62,6 +62,14 @@ RESTART_SAFE = {
 
 NON_DIAGNOSABLE_ERRORS = {"host_busy"}
 
+STATE_REPAIRING = {
+    TaskKind.apply_proxy,
+    TaskKind.stop_proxy,
+    TaskKind.restore_proxy,
+    TaskKind.rollback,
+    TaskKind.uninstall,
+}
+
 
 class TaskCanceled(RuntimeError):
     pass
@@ -217,6 +225,7 @@ class TaskRunner:
             known_agent_version = host.remote_agent_version
 
         try:
+            collection_error: dict[str, str] | None = None
             if known_agent_version != AGENT_VERSION:
                 upgraded = await self.ssh.run_payload(creds, "upgrade_agent", {}, timeout=60)
                 known_agent_version = str(upgraded.get("agent_version") or "unknown")
@@ -227,6 +236,13 @@ class TaskRunner:
             issues = self._consistency_issues(expected_mode, expected_selection, status)
         except SSHError as exc:
             status = {}
+            technical_error = redact_text(f"{exc}: {exc.detail}" if exc.detail else str(exc))[
+                -1200:
+            ]
+            collection_error = {
+                "code": exc.code,
+                "detail": technical_error,
+            }
             issues = [f"远端巡检失败：{exc.code}"]
 
         async with self.session_factory() as session:
@@ -256,6 +272,7 @@ class TaskRunner:
             expected_mode,
             expected_selection,
             status,
+            collection_error=collection_error,
         )
 
     @staticmethod
@@ -293,9 +310,13 @@ class TaskRunner:
         expected_mode: ProxyMode,
         expected_selection: dict[str, Any] | None,
         status: dict[str, Any],
+        *,
+        collection_error: dict[str, str] | None = None,
     ) -> None:
         now = datetime.now(UTC)
+        signature = "|".join(issues)
         async with self.session_factory() as session:
+            superseded: Task | None = None
             latest = await session.scalar(
                 select(Task)
                 .where(Task.host_id == host_id, Task.kind == TaskKind.consistency_check)
@@ -303,10 +324,48 @@ class TaskRunner:
                 .limit(1)
             )
             if latest is not None:
+                latest_result = dict(latest.result or {})
+                previous_signature = str(latest_result.get("monitor_signature") or "")
+                if not previous_signature:
+                    previous_issues = latest_result.get("issues")
+                    if isinstance(previous_issues, list):
+                        previous_signature = "|".join(str(item) for item in previous_issues)
+                if (
+                    not latest_result.get("monitor_recovered_at")
+                    and previous_signature == signature
+                ):
+                    occurrences = int(latest_result.get("monitor_occurrences") or 1) + 1
+                    latest.result = {
+                        **latest_result,
+                        "monitor_signature": signature,
+                        "monitor_occurrences": occurrences,
+                        "monitor_last_seen_at": now.isoformat(),
+                        "collection_error": collection_error,
+                        "actual": {
+                            "singbox_active": status.get("singbox_active"),
+                            "config_consistent": status.get("config_consistent"),
+                            "active_config": status.get("active_config"),
+                            "connectivity_ok": status.get("connectivity_ok"),
+                        },
+                    }
+                    base_message = str(
+                        latest_result.get("monitor_base_message") or latest.message.split("；")[0]
+                    )
+                    latest.message = (
+                        f"{base_message}；故障仍持续，已合并 {occurrences - 1} 次重复巡检"
+                    )
+                    await session.commit()
+                    return
+                if (
+                    not latest_result.get("monitor_recovered_at")
+                    and previous_signature
+                    and previous_signature != signature
+                ):
+                    superseded = latest
                 created_at = latest.created_at
                 if created_at.tzinfo is None:
                     created_at = created_at.replace(tzinfo=UTC)
-                if now - created_at < timedelta(
+                if previous_signature == signature and now - created_at < timedelta(
                     seconds=self.settings.monitor_alert_cooldown_seconds
                 ):
                     return
@@ -320,14 +379,38 @@ class TaskRunner:
             task.status = TaskStatus.running
             task.started_at = now
             task.progress = 90
+            if superseded is not None:
+                superseded.result = {
+                    **(superseded.result or {}),
+                    "monitor_superseded_at": now.isoformat(),
+                    "monitor_superseded_by_task_id": task.id,
+                }
+                superseded.message = (
+                    f"{superseded.message}；后续巡检已转为任务 #{task.id} 的其他故障"
+                )
+            if collection_error:
+                error_code = "remote_status_failed"
+                message = "目标 VPS 状态巡检失败"
+            elif issues == ["代理服务运行但公网探测失败"]:
+                error_code = "proxy_connectivity_failed"
+                message = "目标 VPS 代理服务运行，但公网连通性探测失败"
+            else:
+                error_code = "proxy_state_mismatch"
+                message = "一致性监测发现控制端与目标 VPS 状态不同步"
             await self._finish(
                 session,
                 task,
                 TaskStatus.failed,
-                "proxy_state_mismatch",
-                "一致性监测发现控制端与目标 VPS 状态不同步",
+                error_code,
+                message,
                 {
                     "issues": issues,
+                    "monitor_signature": signature,
+                    "monitor_occurrences": 1,
+                    "monitor_first_seen_at": now.isoformat(),
+                    "monitor_last_seen_at": now.isoformat(),
+                    "monitor_base_message": message,
+                    "collection_error": collection_error,
                     "expected_mode": expected_mode.value,
                     "expected_selection": expected_selection,
                     "actual": {
@@ -1393,6 +1476,31 @@ class TaskRunner:
                 "resolved_at": task.finished_at.isoformat() if task.finished_at else None,
             }
             marker = f"已由任务 #{task.id} 验证解决"
+            if marker not in previous.message:
+                previous.message = f"{previous.message}；{marker}"
+        if task.host_id is None or task.kind not in STATE_REPAIRING:
+            return
+        monitor_failures = (
+            await session.scalars(
+                select(Task).where(
+                    Task.id < task.id,
+                    Task.kind == TaskKind.consistency_check,
+                    Task.host_id == task.host_id,
+                    Task.status == TaskStatus.failed,
+                )
+            )
+        ).all()
+        for previous in monitor_failures:
+            previous_result = dict(previous.result or {})
+            if previous_result.get("resolved_by_task_id"):
+                continue
+            previous.result = {
+                **previous_result,
+                "resolved_by_task_id": task.id,
+                "resolved_at": task.finished_at.isoformat() if task.finished_at else None,
+                "monitor_recovered_at": task.finished_at.isoformat() if task.finished_at else None,
+            }
+            marker = f"已由网络恢复任务 #{task.id} 验证解决"
             if marker not in previous.message:
                 previous.message = f"{previous.message}；{marker}"
 

@@ -22,7 +22,7 @@ sing-box TUN + systemd rollback timer
 
 `python-telegram-bot` 使用单线程 update 顺序处理和异步长任务，避免 ConversationHandler 状态竞争。TaskRunner 内部不阻塞 Bot 轮询；任务进度写数据库，Bot 通过编辑同一条状态消息展示。
 
-TaskRunner 内含一致性巡检协程。它避开正在执行网络修改的 VPS，核对数据库期望出口、远端活动配置 SHA-256、资源指纹、服务状态和公网探测。连续失败达到阈值后创建 `consistency_check` 失败任务，并由 Codex Worker 自动执行只读诊断；未经管理员确认不会自动重放切换、回滚或卸载。
+TaskRunner 内含一致性巡检协程。它避开正在执行网络修改的 VPS，核对数据库期望出口、远端活动配置 SHA-256、资源指纹、服务状态和公网探测。连续失败达到阈值后创建 `consistency_check` 失败任务，并由 Codex Worker 自动执行只读诊断；状态采集失败、代理连通性失败和真实配置漂移使用不同错误码。同一未恢复故障只更新首次任务的最近发现时间和累计次数，不重复创建任务或唤醒 Codex。未经管理员确认不会自动重放切换、回滚或卸载。
 
 ## 数据域
 

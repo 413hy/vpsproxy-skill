@@ -43,7 +43,7 @@ class FakeSSH:
     ) -> dict[str, Any]:
         self.actions.append(action)
         assert action == "upgrade_agent"
-        return {"agent_version": "0.3.2"}
+        return {"agent_version": "0.3.3"}
 
     async def run_agent(
         self, _creds: object, action: str, _data: dict[str, Any], *, timeout: int
@@ -295,6 +295,210 @@ async def test_consistency_monitor_queues_codex_diagnosis() -> None:
             select(CodexTask).where(CodexTask.source_task_id == task.id)
         )
         assert diagnostic is not None and diagnostic.operation == "diagnose"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_monitor_classifies_remote_status_failure_and_deduplicates() -> None:
+    engine = create_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = create_sessionmaker(engine)
+    key = generate_key()
+    secret_box = SecretBox(key)
+    async with factory() as session:
+        host = await Repository(session, secret_box).add_host(
+            name="monitored",
+            host="203.0.113.30",
+            port=22,
+            username="root",
+            auth_method=AuthMethod.password,
+            secret="test-only",  # noqa: S106
+            known_host="known-host",
+        )
+        await session.commit()
+        host_id = host.id
+    runner = TaskRunner(factory, settings(key), secret_box, ssh_client=FakeSSH())
+    args = (
+        host_id,
+        ["远端巡检失败：remote_payload_failed"],
+        ProxyMode.proxy,
+        {"kind": "node", "resource_id": 1, "fingerprint": "a" * 64},
+        {},
+    )
+    collection_error = {
+        "code": "remote_payload_failed",
+        "detail": "远端 Agent 执行失败: probe timed out",
+    }
+
+    await runner._record_monitor_failure(
+        *args,
+        collection_error=collection_error,
+    )
+    await runner._record_monitor_failure(
+        *args,
+        collection_error=collection_error,
+    )
+
+    async with factory() as session:
+        tasks = list(
+            await session.scalars(select(Task).where(Task.kind == TaskKind.consistency_check))
+        )
+        diagnostics = list(await session.scalars(select(CodexTask)))
+        assert len(tasks) == 1
+        assert len(diagnostics) == 1
+        assert tasks[0].error_code == "remote_status_failed"
+        assert tasks[0].result["monitor_occurrences"] == 2
+        assert tasks[0].result["collection_error"]["detail"].endswith("probe timed out")
+        assert "已合并 1 次重复巡检" in tasks[0].message
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_monitor_classifies_connectivity_failure() -> None:
+    engine = create_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = create_sessionmaker(engine)
+    key = generate_key()
+    secret_box = SecretBox(key)
+    async with factory() as session:
+        host = await Repository(session, secret_box).add_host(
+            name="monitored",
+            host="203.0.113.30",
+            port=22,
+            username="root",
+            auth_method=AuthMethod.password,
+            secret="test-only",  # noqa: S106
+            known_host="known-host",
+        )
+        await session.commit()
+        host_id = host.id
+    runner = TaskRunner(factory, settings(key), secret_box, ssh_client=FakeSSH())
+
+    await runner._record_monitor_failure(
+        host_id,
+        ["代理服务运行但公网探测失败"],
+        ProxyMode.proxy,
+        {"kind": "node", "resource_id": 1, "fingerprint": "a" * 64},
+        {
+            "singbox_active": "active",
+            "config_consistent": True,
+            "connectivity_ok": False,
+        },
+    )
+
+    async with factory() as session:
+        task = await session.scalar(select(Task).where(Task.kind == TaskKind.consistency_check))
+        assert task is not None
+        assert task.error_code == "proxy_connectivity_failed"
+        assert "公网连通性探测失败" in task.message
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_monitor_supersedes_unresolved_failure_when_signature_changes() -> None:
+    engine = create_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = create_sessionmaker(engine)
+    key = generate_key()
+    secret_box = SecretBox(key)
+    async with factory() as session:
+        host = await Repository(session, secret_box).add_host(
+            name="monitored",
+            host="203.0.113.30",
+            port=22,
+            username="root",
+            auth_method=AuthMethod.password,
+            secret="test-only",  # noqa: S106
+            known_host="known-host",
+        )
+        await session.commit()
+        host_id = host.id
+    runner = TaskRunner(factory, settings(key), secret_box, ssh_client=FakeSSH())
+    expected = {"kind": "node", "resource_id": 1, "fingerprint": "a" * 64}
+
+    await runner._record_monitor_failure(
+        host_id,
+        ["远端巡检失败：remote_payload_failed"],
+        ProxyMode.proxy,
+        expected,
+        {},
+        collection_error={"code": "remote_payload_failed", "detail": "probe timed out"},
+    )
+    await runner._record_monitor_failure(
+        host_id,
+        ["代理服务运行但公网探测失败"],
+        ProxyMode.proxy,
+        expected,
+        {
+            "singbox_active": "active",
+            "config_consistent": True,
+            "connectivity_ok": False,
+        },
+    )
+
+    async with factory() as session:
+        tasks = list(
+            await session.scalars(
+                select(Task).where(Task.kind == TaskKind.consistency_check).order_by(Task.id)
+            )
+        )
+        assert len(tasks) == 2
+        assert tasks[0].result["monitor_superseded_by_task_id"] == tasks[1].id
+        assert tasks[1].error_code == "proxy_connectivity_failed"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_successful_network_repair_resolves_monitor_failures() -> None:
+    engine = create_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = create_sessionmaker(engine)
+    key = generate_key()
+    secret_box = SecretBox(key)
+    async with factory() as session:
+        repo = Repository(session, secret_box)
+        host = await repo.add_host(
+            name="monitored",
+            host="203.0.113.30",
+            port=22,
+            username="root",
+            auth_method=AuthMethod.password,
+            secret="test-only",  # noqa: S106
+            known_host="known-host",
+        )
+        failure = await repo.create_task(
+            kind=TaskKind.consistency_check,
+            actor_user_id=0,
+            host_id=host.id,
+        )
+        failure.status = TaskStatus.failed
+        failure.result = {"issues": ["代理服务运行但公网探测失败"]}
+        repair = await repo.create_task(
+            kind=TaskKind.stop_proxy,
+            actor_user_id=1,
+            host_id=host.id,
+        )
+        runner = TaskRunner(factory, settings(key), secret_box, ssh_client=FakeSSH())
+        await runner._finish(
+            session,
+            repair,
+            TaskStatus.succeeded,
+            None,
+            "已切回 VPS 本地出口",
+        )
+        failure_id = failure.id
+        repair_id = repair.id
+
+    async with factory() as session:
+        failure = await session.get(Task, failure_id)
+        assert failure is not None
+        assert failure.result["resolved_by_task_id"] == repair_id
+        assert failure.result["monitor_recovered_at"]
+        assert f"网络恢复任务 #{repair_id}" in failure.message
     await engine.dispose()
 
 

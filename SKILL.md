@@ -25,7 +25,7 @@ Do not merge these stores:
 3. Target VPS libraries: copies explicitly imported to that VPS; target tests run through that VPS.
 4. Target proxy state: one active outbound at most, or persistent local-exit mode.
 
-The controller periodically compares its expected target state with the Agent's active config SHA-256, resource fingerprint, sing-box service state, and connectivity. A persistent mismatch creates a `consistency_check` failure and automatically queues the read-only diagnosis Skill. Do not silently overwrite controller intent with observed remote state, and do not automatically replay a network-changing operation without explicit confirmation.
+The controller periodically compares its expected target state with the Agent's active config SHA-256, resource fingerprint, sing-box service state, and connectivity. Persistent failures are classified as status collection, connectivity, or state mismatch errors and automatically queue the read-only diagnosis Skill. Repeated observations of one unresolved signature must update the original task instead of creating more tasks or Codex runs. Do not silently overwrite controller intent with observed remote state, and do not automatically replay a network-changing operation without explicit confirmation.
 
 ## Codex Admission Workflow
 

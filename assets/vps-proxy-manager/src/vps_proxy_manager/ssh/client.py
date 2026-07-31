@@ -229,7 +229,12 @@ class SSHClient:
                 if isinstance(result.stderr, bytes)
                 else str(result.stderr or "")
             )
-            raise SSHError("remote_payload_failed", stderr.strip() or "远端任务执行失败")
+            detail = stderr.strip()
+            raise SSHError(
+                "remote_payload_failed",
+                "远端 Agent 执行失败",
+                detail=detail[-2000:] if detail else "远端进程未返回错误详情",
+            )
         try:
             stdout = (
                 result.stdout.decode()

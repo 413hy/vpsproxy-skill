@@ -30,10 +30,12 @@ class FakeSSH:
         *,
         connectivity_ok: bool = True,
         config_consistent: bool = True,
+        singbox_active: str = "active",
         activation_states: list[str] | None = None,
     ) -> None:
         self.connectivity_ok = connectivity_ok
         self.config_consistent = config_consistent
+        self.singbox_active = singbox_active
         self.activation_states = list(activation_states or [])
         self.actions: list[str] = []
         self.selection: dict[str, Any] | None = None
@@ -67,7 +69,7 @@ class FakeSSH:
             activation_state = self.activation_states.pop(0) if self.activation_states else None
             return {
                 "status": {
-                    "singbox_active": "active",
+                    "singbox_active": self.singbox_active,
                     "connectivity_ok": self.connectivity_ok,
                     "config_consistent": self.config_consistent,
                     "active_config": {
@@ -393,6 +395,111 @@ async def test_monitor_classifies_connectivity_failure() -> None:
         assert task is not None
         assert task.error_code == "proxy_connectivity_failed"
         assert "公网连通性探测失败" in task.message
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_monitor_uses_longer_connectivity_threshold_and_recovery_debounce(
+    monkeypatch: Any,
+) -> None:
+    engine = create_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = create_sessionmaker(engine)
+    key = generate_key()
+    secret_box = SecretBox(key)
+    async with factory() as session:
+        host = await Repository(session, secret_box).add_host(
+            name="monitored",
+            host="203.0.113.30",
+            port=22,
+            username="root",
+            auth_method=AuthMethod.password,
+            secret="test-only",  # noqa: S106
+            known_host="known-host",
+        )
+        await session.commit()
+        host_id = host.id
+    runner = TaskRunner(
+        factory,
+        settings(key),
+        secret_box,
+        ssh_client=FakeSSH(singbox_active="inactive"),
+    )
+    recovered: list[dict[str, Any]] = []
+
+    async def record_recovery(_host_id: int, status: dict[str, Any]) -> None:
+        recovered.append(status)
+
+    monkeypatch.setattr(runner, "_mark_monitor_recovered", record_recovery)
+
+    assert runner._monitor_failure_threshold(["代理服务运行但公网探测失败"]) == 5
+    assert runner._monitor_failure_threshold(["数据库期望本地出口，但 sing-box 仍在运行"]) == 2
+    await runner._monitor_host(host_id)
+    assert recovered == []
+    await runner._monitor_host(host_id)
+    assert len(recovered) == 1
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_monitor_sends_one_recovery_notification(monkeypatch: Any) -> None:
+    engine = create_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = create_sessionmaker(engine)
+    key = generate_key()
+    secret_box = SecretBox(key)
+    async with factory() as session:
+        repo = Repository(session, secret_box)
+        host = await repo.add_host(
+            name="monitored",
+            host="203.0.113.30",
+            port=22,
+            username="root",
+            auth_method=AuthMethod.password,
+            secret="test-only",  # noqa: S106
+            known_host="known-host",
+        )
+        task = await repo.create_task(
+            kind=TaskKind.consistency_check,
+            actor_user_id=0,
+            host_id=host.id,
+        )
+        task.status = TaskStatus.failed
+        task.message = "目标 VPS 代理服务运行，但公网连通性探测失败"
+        task.result = {
+            "monitor_occurrences": 6,
+            "monitor_first_seen_at": "2026-08-02T18:37:45+00:00",
+        }
+        await session.commit()
+        host_id = host.id
+        task_id = task.id
+    runner = TaskRunner(factory, settings(key), secret_box, ssh_client=FakeSSH())
+    notifications: list[dict[str, Any]] = []
+
+    async def notify(event: dict[str, Any]) -> bool:
+        notifications.append(event)
+        return True
+
+    monkeypatch.setattr(runner, "_send_monitor_recovery", notify)
+    healthy = {
+        "singbox_active": "active",
+        "config_consistent": True,
+        "connectivity_ok": True,
+    }
+
+    await runner._mark_monitor_recovered(host_id, healthy)
+    await runner._mark_monitor_recovered(host_id, healthy)
+
+    async with factory() as session:
+        task = await session.get(Task, task_id)
+        assert task is not None
+        assert task.result["monitor_recovered_at"]
+        assert task.result["monitor_recovery_notified_at"]
+        assert task.result["monitor_recovery_status"] == healthy
+        assert "后续巡检已恢复一致" in task.message
+    assert len(notifications) == 1
     await engine.dispose()
 
 

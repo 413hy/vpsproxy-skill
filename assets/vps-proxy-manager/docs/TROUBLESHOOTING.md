@@ -106,6 +106,8 @@ sudo nft list ruleset
 
 如果 sing-box 运行且配置一致，但 `connectivity_ok=false`，通常是当前节点失效、代理 DNS 上游不可达或节点服务器重置连接。先在目标 VPS 的订阅页面重新测速，选择已验证可用的节点；没有可用节点时应切回 VPS 本地出口，避免处于“服务运行但无法联网”的状态。
 
+0.3.4 起，单纯公网连通性波动需连续 5 次失败才会建立告警，SSH/Agent/配置异常仍为连续 2 次。故障恢复也需要连续 2 次健康巡检确认，确认后 Telegram 会主动通知“已自动恢复”，历史任务显示为“已解决”。这些阈值可通过 `VPSPM_MONITOR_CONNECTIVITY_FAILURE_THRESHOLD` 和 `VPSPM_MONITOR_RECOVERY_THRESHOLD` 调整。
+
 ## 本地出口仍显示代理 IP
 
 1. Telegram 执行 `切回本地出口`。

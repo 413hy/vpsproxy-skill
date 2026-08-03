@@ -10,6 +10,8 @@ from typing import Any
 import structlog
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import TelegramError
 
 from vps_proxy_manager.config import Settings
 from vps_proxy_manager.crypto import SecretBox
@@ -95,6 +97,7 @@ class TaskRunner:
         self._worker: asyncio.Task[None] | None = None
         self._monitor_worker: asyncio.Task[None] | None = None
         self._monitor_failures: dict[int, tuple[str, int]] = {}
+        self._monitor_successes: dict[int, int] = {}
 
     async def start(self) -> None:
         if self._worker is not None:
@@ -257,14 +260,20 @@ class TaskRunner:
             await session.commit()
 
         if not issues:
+            successes = self._monitor_successes.get(host_id, 0) + 1
+            self._monitor_successes[host_id] = successes
+            if successes < self.settings.monitor_recovery_threshold:
+                return
             self._monitor_failures.pop(host_id, None)
-            await self._mark_monitor_recovered(host_id)
+            self._monitor_successes.pop(host_id, None)
+            await self._mark_monitor_recovered(host_id, status)
             return
+        self._monitor_successes.pop(host_id, None)
         signature = "|".join(issues)
         old_signature, old_count = self._monitor_failures.get(host_id, ("", 0))
         count = old_count + 1 if old_signature == signature else 1
         self._monitor_failures[host_id] = (signature, count)
-        if count < self.settings.monitor_failure_threshold:
+        if count < self._monitor_failure_threshold(issues):
             return
         await self._record_monitor_failure(
             host_id,
@@ -274,6 +283,11 @@ class TaskRunner:
             status,
             collection_error=collection_error,
         )
+
+    def _monitor_failure_threshold(self, issues: list[str]) -> int:
+        if issues == ["代理服务运行但公网探测失败"]:
+            return self.settings.monitor_connectivity_failure_threshold
+        return self.settings.monitor_failure_threshold
 
     @staticmethod
     def _consistency_issues(
@@ -422,7 +436,9 @@ class TaskRunner:
                 },
             )
 
-    async def _mark_monitor_recovered(self, host_id: int) -> None:
+    async def _mark_monitor_recovered(self, host_id: int, status: dict[str, Any]) -> None:
+        notify: dict[str, Any] | None = None
+        now = datetime.now(UTC)
         async with self.session_factory() as session:
             latest = await session.scalar(
                 select(Task)
@@ -434,15 +450,110 @@ class TaskRunner:
                 .order_by(Task.created_at.desc())
                 .limit(1)
             )
-            if latest is None or (latest.result or {}).get("monitor_recovered_at"):
+            if latest is None:
                 return
-            latest.result = {
-                **(latest.result or {}),
-                "monitor_recovered_at": datetime.now(UTC).isoformat(),
-            }
-            if "后续巡检已恢复一致" not in latest.message:
-                latest.message = f"{latest.message}；后续巡检已恢复一致"
+            result = dict(latest.result or {})
+            if not result.get("monitor_recovered_at"):
+                result["monitor_recovered_at"] = now.isoformat()
+                result["monitor_recovery_status"] = {
+                    "singbox_active": status.get("singbox_active"),
+                    "config_consistent": status.get("config_consistent"),
+                    "connectivity_ok": status.get("connectivity_ok"),
+                }
+                if "后续巡检已恢复一致" not in latest.message:
+                    latest.message = f"{latest.message}；后续巡检已恢复一致"
+                await Repository(session, self.secret_box).audit(
+                    actor_user_id=0,
+                    action="monitor_recovered",
+                    result="ok",
+                    host_id=host_id,
+                    detail={
+                        "task_id": latest.id,
+                        "occurrences": result.get("monitor_occurrences"),
+                    },
+                )
+            if result.get("resolved_by_task_id") or result.get("monitor_recovery_notified_at"):
+                latest.result = result
+                await session.commit()
+                return
+            host = await Repository(session, self.secret_box).get_host(host_id)
+            if not self.settings.monitor_recovery_notifications:
+                result["monitor_recovery_notified_at"] = now.isoformat()
+                result["monitor_recovery_notification"] = "disabled"
+            else:
+                notify = {
+                    "task_id": latest.id,
+                    "actor_user_id": latest.actor_user_id,
+                    "host_id": host.id,
+                    "host_name": host.name,
+                    "result": result,
+                }
+            latest.result = result
             await session.commit()
+
+        if notify is None:
+            return
+        if await self._send_monitor_recovery(notify):
+            async with self.session_factory() as session:
+                task = await session.get(Task, int(notify["task_id"]))
+                if task is not None:
+                    task.result = {
+                        **(task.result or {}),
+                        "monitor_recovery_notified_at": datetime.now(UTC).isoformat(),
+                    }
+                    await session.commit()
+
+    async def _send_monitor_recovery(self, event: dict[str, Any]) -> bool:
+        try:
+            result = event.get("result", {})
+            occurrences = int(result.get("monitor_occurrences") or 1)
+            first_seen = str(result.get("monitor_first_seen_at") or "")
+            recovered_at = str(result.get("monitor_recovered_at") or "")
+            duration_text = ""
+            try:
+                duration = datetime.fromisoformat(recovered_at) - datetime.fromisoformat(first_seen)
+                duration_text = f"\n持续时间：约 {max(1, int(duration.total_seconds() // 60))} 分钟"
+            except (TypeError, ValueError):
+                pass
+            task_id = int(event["task_id"])
+            host_id = int(event["host_id"])
+            text = (
+                f"VPS 监控告警 #{task_id} 已自动恢复\n\n"
+                f"目标：{event['host_name']}\n"
+                f"结果：连续 {self.settings.monitor_recovery_threshold} 次巡检确认"
+                "代理公网访问、配置和服务均正常\n"
+                f"失败巡检：{occurrences} 次"
+                f"{duration_text}\n\n无需手工处理。"
+            )
+            markup = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("查看原任务", callback_data=f"t:v:{task_id}")],
+                    [InlineKeyboardButton("查看此 VPS", callback_data=f"h:v:{host_id}")],
+                ]
+            )
+            targets = {int(event.get("actor_user_id") or 0), *self.settings.admin_user_ids}
+            async with Bot(self.settings.telegram_bot_token) as bot:
+                for chat_id in targets:
+                    if chat_id > 0:
+                        await bot.send_message(
+                            chat_id=chat_id,
+                            text=text[:4000],
+                            reply_markup=markup,
+                        )
+            return True
+        except TelegramError as exc:
+            log.warning(
+                "monitor_recovery_notification_failed",
+                task_id=event.get("task_id"),
+                error=redact_text(str(exc)),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "monitor_recovery_notification_internal_error",
+                task_id=event.get("task_id"),
+                error=redact_text(str(exc)),
+            )
+        return False
 
     async def _run_one(self, task_id: int) -> None:
         async with self.session_factory() as session:
@@ -1499,6 +1610,9 @@ class TaskRunner:
                 "resolved_by_task_id": task.id,
                 "resolved_at": task.finished_at.isoformat() if task.finished_at else None,
                 "monitor_recovered_at": task.finished_at.isoformat() if task.finished_at else None,
+                "monitor_recovery_notified_at": task.finished_at.isoformat()
+                if task.finished_at
+                else None,
             }
             marker = f"已由网络恢复任务 #{task.id} 验证解决"
             if marker not in previous.message:

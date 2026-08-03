@@ -1380,6 +1380,10 @@ async def show_controller_status(
         f"Codex Worker：{'启用' if settings.codex_enabled else '停用'}\n"
         f"Codex 模型：{settings.codex_model} · {settings.codex_reasoning_effort}\n"
         f"一致性巡检：{monitor_text}\n"
+        f"告警阈值：配置/SSH {settings.monitor_failure_threshold} 次 · "
+        f"公网 {settings.monitor_connectivity_failure_threshold} 次\n"
+        f"恢复确认：{settings.monitor_recovery_threshold} 次 · "
+        f"通知{'开启' if settings.monitor_recovery_notifications else '关闭'}\n"
         f"本地测速并发：{settings.speedtest_concurrency}\n"
         f"远端自动回滚：{settings.remote_rollback_seconds} 秒"
     )

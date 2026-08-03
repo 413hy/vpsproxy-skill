@@ -15,7 +15,14 @@ from telegram.error import TelegramError
 
 from vps_proxy_manager.config import Settings
 from vps_proxy_manager.crypto import SecretBox
-from vps_proxy_manager.models import CodexTask, CodexTaskStatus, HostLifecycle, Task
+from vps_proxy_manager.models import (
+    CodexTask,
+    CodexTaskStatus,
+    HostLifecycle,
+    Task,
+    TaskKind,
+    VpsHost,
+)
 from vps_proxy_manager.services.repository import Repository
 from vps_proxy_manager.ssh.client import SSHClient, SSHError, credentials_from_candidate
 from vps_proxy_manager.utils.redact import redact_obj, redact_text
@@ -485,12 +492,25 @@ class CodexWorker:
                 source = await session.get(Task, task.source_task_id)
                 if source is None:
                     return
+                recovered = bool((source.result or {}).get("monitor_recovered_at"))
+                if started and recovered:
+                    return
+                host = await session.get(VpsHost, source.host_id) if source.host_id else None
+                host_name = host.name if host is not None else "未知 VPS"
                 targets = {source.actor_user_id, *self.settings.admin_user_ids}
                 if started:
-                    text = (
-                        f"后台任务 #{source.id} 执行失败。\n"
-                        f"Codex 已自动介入诊断（诊断任务 #{task.id}）。"
-                    )
+                    if source.kind == TaskKind.consistency_check:
+                        text = (
+                            f"VPS 监控告警 #{source.id}\n"
+                            f"目标：{host_name}\n"
+                            f"问题：{source.message.split('；')[0]}\n"
+                            f"Codex 已自动介入诊断（诊断任务 #{task.id}）。"
+                        )
+                    else:
+                        text = (
+                            f"后台任务 #{source.id} 执行失败。\n"
+                            f"Codex 已自动介入诊断（诊断任务 #{task.id}）。"
+                        )
                 elif task.status == CodexTaskStatus.succeeded:
                     diagnosis = task.result.get("diagnosis", {})
                     actions = diagnosis.get("recommended_actions", [])
@@ -501,6 +521,8 @@ class CodexWorker:
                         f"结论：{diagnosis.get('summary', task.message)}"
                         + (f"\n\n建议：\n{action_text}" if action_text else "")
                     )
+                    if recovered:
+                        text = f"该监控告警已自动恢复，无需手工处理。\n\n{text}"
                 else:
                     text = f"Codex 自动诊断 #{task.id} 失败：{task.message}"
             rows = [

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vps-proxy-manager"
-version = "0.3.3"
+version = "0.3.4"
 description = "Telegram controlled manager for authorized VPS sing-box global proxy routing"
 readme = "README.md"
 requires-python = ">=3.11"

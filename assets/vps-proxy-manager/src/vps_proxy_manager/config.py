@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     monitor_enabled: bool = True
     monitor_interval_seconds: int = Field(default=60, ge=30, le=3600)
     monitor_failure_threshold: int = Field(default=2, ge=1, le=5)
+    monitor_connectivity_failure_threshold: int = Field(default=5, ge=2, le=20)
+    monitor_recovery_threshold: int = Field(default=2, ge=1, le=5)
+    monitor_recovery_notifications: bool = True
     monitor_alert_cooldown_seconds: int = Field(default=1800, ge=300, le=86400)
     codex_enabled: bool = True
     codex_cli: str = "codex"
